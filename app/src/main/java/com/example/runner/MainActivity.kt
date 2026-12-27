@@ -1,6 +1,13 @@
 package com.example.runner
 
+import android.content.Context
+import android.os.Build
 import android.os.Bundle
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
+import android.media.AudioManager
+import android.media.ToneGenerator
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.Canvas
@@ -22,6 +29,7 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -39,12 +47,24 @@ private const val FOCAL = 6f
 private const val LANE_COUNT = 3
 private const val LANE_SPREAD = 0.28f
 
-data class Obstacle(var lane: Int, var z: Float, var height: Float, var passed: Boolean = false)
+enum class ObstacleType { LOW_BARRIER, HIGH_TRAIN, OVERHEAD_BAR }
+enum class PowerType { SHIELD, MAGNET }
+
+data class Obstacle(var lane: Int, var z: Float, var type: ObstacleType, var passed: Boolean = false) {
+    val height: Float get() = when (type) {
+        ObstacleType.LOW_BARRIER -> 1.2f
+        ObstacleType.HIGH_TRAIN -> 2.5f
+        ObstacleType.OVERHEAD_BAR -> -1f
+    }
+}
+
 data class Coin(var lane: Int, var z: Float, var collected: Boolean = false)
+data class PowerUp(var lane: Int, var z: Float, var type: PowerType, var collected: Boolean = false)
 data class Particle(var x: Float, var y: Float, var vx: Float, var vy: Float, var life: Float, var maxLife: Float, var color: Color, var size: Float)
 data class Star(var x: Float, var y: Float, var size: Float, var twinkle: Float)
 data class SpeedLine(var x: Float, var y: Float, var len: Float, var speed: Float, var alpha: Float)
 data class Building(var x: Float, var w: Float, var h: Float, var layer: Int, var windowPhase: Float)
+data class RainDrop(var x: Float, var y: Float, var speed: Float, var len: Float)
 
 class Game {
     var playerLane = 1
@@ -52,16 +72,20 @@ class Game {
     var playerY = 0f
     var playerVy = 0f
     var onGround = true
+    var isSliding = false
+    var slideTime = 0f
     var lean = 0f
     var runPhase = 0f
     var jumpRotation = 0f
 
     val obstacles = mutableListOf<Obstacle>()
     val coins = mutableListOf<Coin>()
+    val powerUps = mutableListOf<PowerUp>()
     val particles = mutableListOf<Particle>()
     val stars = mutableListOf<Star>()
     val speedLines = mutableListOf<SpeedLine>()
     val buildings = mutableListOf<Building>()
+    val rain = mutableListOf<RainDrop>()
 
     var speed = 30f
     var distance = 0f
@@ -74,9 +98,13 @@ class Game {
     var time = 0f
     var streak = 0
     var dayNight = 0f
+    var shieldTime = 0f
+    var magnetTime = 0f
+    var soundOn = true
 
     private var spawnTimer = 0f
     private var coinTimer = 0f
+    private var powerTimer = 0f
 
     init {
         repeat(80) {
@@ -88,20 +116,34 @@ class Game {
             buildings.add(Building(Random.nextFloat(), 0.06f + Random.nextFloat() * 0.08f,
                 0.08f + Random.nextFloat() * 0.16f + layer * 0.04f, layer, Random.nextFloat() * 6.28f))
         }
+        repeat(70) {
+            rain.add(RainDrop(Random.nextFloat(), Random.nextFloat(), 1.5f + Random.nextFloat() * 1.5f,
+                0.02f + Random.nextFloat() * 0.03f))
+        }
     }
 
     fun reset() {
         playerLane = 1; playerX = 1f
         playerY = 0f; playerVy = 0f; onGround = true
-        obstacles.clear(); coins.clear(); particles.clear(); speedLines.clear()
+        isSliding = false; slideTime = 0f
+        obstacles.clear(); coins.clear(); powerUps.clear()
+        particles.clear(); speedLines.clear()
         speed = 30f; distance = 0f; score = 0
-        gameOver = false; spawnTimer = 0f; coinTimer = 0f
+        gameOver = false; spawnTimer = 0f; coinTimer = 0f; powerTimer = 0f
         shake = 0f; scorePulse = 0f; flash = 0f; streak = 0
         lean = 0f; jumpRotation = 0f
+        shieldTime = 0f; magnetTime = 0f
     }
 
     fun jump() {
-        if (onGround && !gameOver) { playerVy = 15f; onGround = false; jumpRotation = 0f }
+        if (onGround && !gameOver && !isSliding) {
+            playerVy = 15f; onGround = false; jumpRotation = 0f
+        }
+    }
+    fun slide() {
+        if (onGround && !gameOver && !isSliding) {
+            isSliding = true; slideTime = 0.55f
+        }
     }
     fun moveLeft() { if (!gameOver && playerLane > 0) { playerLane--; lean = -1f } }
     fun moveRight() { if (!gameOver && playerLane < LANE_COUNT - 1) { playerLane++; lean = 1f } }
@@ -125,6 +167,13 @@ class Game {
         lean += (0f - lean) * min(1f, dt * 9f)
         scorePulse = max(0f, scorePulse - dt * 4f)
         shake = max(0f, shake - dt * 4f)
+
+        if (isSliding) {
+            slideTime -= dt
+            if (slideTime <= 0f) isSliding = false
+        }
+        if (shieldTime > 0f) shieldTime -= dt
+        if (magnetTime > 0f) magnetTime -= dt
 
         if (!onGround) {
             playerY += playerVy * dt
@@ -156,15 +205,35 @@ class Game {
             o.z -= speed * dt
             if (o.z < -2f) { obsRm.add(o); continue }
             if (!o.passed && abs(o.z - PLAYER_Z) < 2f) {
-                if (abs(o.lane - playerX) < 0.4f && playerY < o.height * 0.9f) {
-                    gameOver = true
-                    bestScore = max(bestScore, score)
-                    shake = 1f
-                    flash = 1f
-                    repeat(30) {
-                        particles.add(Particle(playerX - 1f, 0f,
-                            Random.nextFloat() * 1.4f - 0.7f, -Random.nextFloat() * 1.2f,
-                            0.9f, 0.9f, Color(0xFFFF5533), 1.5f))
+                if (abs(o.lane - playerX) < 0.4f) {
+                    val hit = when (o.type) {
+                        ObstacleType.OVERHEAD_BAR -> !isSliding
+                        ObstacleType.LOW_BARRIER -> playerY < o.height * 0.9f
+                        ObstacleType.HIGH_TRAIN -> playerY < o.height * 0.9f
+                    }
+                    if (hit) {
+                        if (shieldTime > 0f) {
+                            shieldTime = 0f
+                            o.passed = true
+                            shake = 0.4f
+                            triggerVibrate(40)
+                            repeat(16) {
+                                particles.add(Particle(playerX - 1f, -0.5f,
+                                    Random.nextFloat() * 1f - 0.5f, -Random.nextFloat() * 1f,
+                                    0.6f, 0.6f, Color(0xFF00AAFF), 1.3f))
+                            }
+                        } else {
+                            gameOver = true
+                            bestScore = max(bestScore, score)
+                            shake = 1f
+                            flash = 1f
+                            triggerVibrate(120)
+                            repeat(30) {
+                                particles.add(Particle(playerX - 1f, 0f,
+                                    Random.nextFloat() * 1.4f - 0.7f, -Random.nextFloat() * 1.2f,
+                                    0.9f, 0.9f, Color(0xFFFF5533), 1.5f))
+                            }
+                        }
                     }
                 }
             }
@@ -175,6 +244,9 @@ class Game {
         val coinRm = mutableListOf<Coin>()
         for (c in coins) {
             c.z -= speed * dt
+            if (magnetTime > 0f && !c.collected && c.z < 25f && c.z > 0f) {
+                c.lane = playerLane
+            }
             if (c.z < -2f) { coinRm.add(c); continue }
             if (!c.collected && abs(c.z - PLAYER_Z) < 2f &&
                 abs(c.lane - playerX) < 0.5f && playerY < 2.5f
@@ -183,6 +255,7 @@ class Game {
                 streak++
                 score += 10 + min(streak, 10) * 2
                 scorePulse = 1f
+                triggerSound(ToneGenerator.TONE_PROP_BEEP, 40)
                 repeat(14) {
                     particles.add(Particle(c.lane - 1f, -0.5f,
                         Random.nextFloat() * 1f - 0.5f, -Random.nextFloat() * 1f,
@@ -193,6 +266,30 @@ class Game {
         }
         coins.removeAll(coinRm)
 
+        val powRm = mutableListOf<PowerUp>()
+        for (p in powerUps) {
+            p.z -= speed * dt
+            if (p.z < -2f) { powRm.add(p); continue }
+            if (!p.collected && abs(p.z - PLAYER_Z) < 2f &&
+                abs(p.lane - playerX) < 0.5f && playerY < 3f
+            ) {
+                p.collected = true
+                when (p.type) {
+                    PowerType.SHIELD -> shieldTime = 10f
+                    PowerType.MAGNET -> magnetTime = 10f
+                }
+                scorePulse = 1f
+                triggerSound(ToneGenerator.TONE_PROP_ACK, 80)
+                repeat(20) {
+                    particles.add(Particle(p.lane - 1f, -0.5f,
+                        Random.nextFloat() * 1.2f - 0.6f, -Random.nextFloat() * 1.2f,
+                        0.8f, 0.8f, Color(0xFF00AAFF), 1.4f))
+                }
+                powRm.add(p)
+            }
+        }
+        powerUps.removeAll(powRm)
+
         updateParticles(dt)
 
         if (coins.none { it.z < PLAYER_Z - 2f && !it.collected }) streak = 0
@@ -201,6 +298,8 @@ class Game {
         if (spawnTimer <= 0f) { spawnObstacle(); spawnTimer = max(0.7f, 1.6f - distance / 800f) }
         coinTimer -= dt
         if (coinTimer <= 0f) { spawnCoin(); coinTimer = 0.6f + Random.nextFloat() * 0.5f }
+        powerTimer -= dt
+        if (powerTimer <= 0f) { spawnPowerUp(); powerTimer = 12f + Random.nextFloat() * 8f }
     }
 
     private fun updateParticles(dt: Float) {
@@ -217,12 +316,17 @@ class Game {
 
     private fun spawnObstacle() {
         val lane = Random.nextInt(LANE_COUNT)
-        val height = if (Random.nextFloat() < 0.55f) 1.2f else 2.5f
+        val r = Random.nextFloat()
+        val type = when {
+            r < 0.4f -> ObstacleType.LOW_BARRIER
+            r < 0.75f -> ObstacleType.HIGH_TRAIN
+            else -> ObstacleType.OVERHEAD_BAR
+        }
         val z = FAR_Z + Random.nextFloat() * 5f
         val blocked = mutableSetOf<Int>()
         for (o in obstacles) if (abs(o.z - z) < 15f) blocked.add(o.lane)
         if (blocked.contains(lane) || blocked.size >= 2) return
-        obstacles.add(Obstacle(lane, z, height))
+        obstacles.add(Obstacle(lane, z, type))
     }
 
     private fun spawnCoin() {
@@ -230,6 +334,36 @@ class Game {
         val z = FAR_Z - Random.nextFloat() * 15f
         if (obstacles.any { it.lane == lane && abs(it.z - z) < 5f }) return
         coins.add(Coin(lane, z))
+    }
+
+    private fun spawnPowerUp() {
+        val lane = Random.nextInt(LANE_COUNT)
+        val z = FAR_Z + 10f
+        if (obstacles.any { it.lane == lane && abs(it.z - z) < 10f }) return
+        val type = if (Random.nextBoolean()) PowerType.SHIELD else PowerType.MAGNET
+        powerUps.add(PowerUp(lane, z, type))
+    }
+
+    var vibrator: Vibrator? = null
+    var tone: ToneGenerator? = null
+
+    fun triggerVibrate(ms: Long) {
+        if (!soundOn) return
+        vibrator?.let {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                it.vibrate(VibrationEffect.createOneShot(ms, VibrationEffect.DEFAULT_AMPLITUDE))
+            } else {
+                @Suppress("DEPRECATION")
+                it.vibrate(ms)
+            }
+        }
+    }
+
+    fun triggerSound(toneType: Int, ms: Int) {
+        if (!soundOn) return
+        try {
+            tone?.startTone(toneType, ms)
+        } catch (_: Exception) {}
     }
 }
 class MainActivity : ComponentActivity() {
@@ -243,7 +377,30 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 fun GameScreen() {
+    val ctx = LocalContext.current
+    val prefs = remember { ctx.getSharedPreferences("subway_prefs", 0) }
     val game = remember { Game() }
+
+    LaunchedEffect(Unit) {
+        game.bestScore = prefs.getInt("best", 0)
+        game.vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val vm = ctx.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as VibratorManager
+            vm.defaultVibrator
+        } else {
+            @Suppress("DEPRECATION")
+            ctx.getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
+        }
+        game.tone = try {
+            ToneGenerator(AudioManager.STREAM_MUSIC, 70)
+        } catch (_: Exception) { null }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            game.tone?.release()
+        }
+    }
+
     var tick by remember { mutableStateOf(0) }
     var started by remember { mutableStateOf(false) }
 
@@ -262,6 +419,13 @@ fun GameScreen() {
         }
     }
 
+    LaunchedEffect(game.gameOver) {
+        if (game.gameOver && game.score > prefs.getInt("best", 0)) {
+            prefs.edit().putInt("best", game.score).apply()
+            game.bestScore = game.score
+        }
+    }
+
     val gesture = Modifier.pointerInput(Unit) {
         var total = Offset.Zero
         detectDragGestures(
@@ -275,6 +439,8 @@ fun GameScreen() {
                         game.gameOver -> game.reset()
                         else -> game.jump()
                     }
+                } else if (total.y > th && abs(total.y) >= abs(total.x)) {
+                    if (started && !game.gameOver) game.slide()
                 } else if (abs(total.x) > th && abs(total.x) > abs(total.y)) {
                     if (started && !game.gameOver) {
                         if (total.x > 0) game.moveRight() else game.moveLeft()
@@ -300,10 +466,51 @@ fun GameScreen() {
             Text("${game.score}", color = Color.White,
                 fontSize = (36 + game.scorePulse * 10).sp,
                 fontWeight = FontWeight.Bold, textAlign = TextAlign.Center)
+            Text("BEST: ${game.bestScore}", color = Color(0xFFAAAAAA),
+                fontSize = 14.sp)
             if (game.streak >= 2) {
                 Text("x${game.streak}", color = Color(0xFFFFD700),
                     fontSize = 18.sp, fontWeight = FontWeight.Bold)
             }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (game.shieldTime > 0f) {
+                    Text("SHIELD ${game.shieldTime.toInt()}s",
+                        color = Color(0xFF00AAFF), fontSize = 14.sp,
+                        fontWeight = FontWeight.Bold)
+                }
+                if (game.magnetTime > 0f) {
+                    Text("MAGNET ${game.magnetTime.toInt()}s",
+                        color = Color(0xFFFF33AA), fontSize = 14.sp,
+                        fontWeight = FontWeight.Bold)
+                }
+            }
+        }
+
+        // Кнопка звука в правом верхнем углу
+        Box(
+            Modifier
+                .align(Alignment.TopEnd)
+                .padding(top = 48.dp, end = 16.dp)
+                .pointerInput(Unit) {
+                    detectDragGestures { ch, _ ->
+                        ch.consume()
+                    }
+                }
+        ) {
+            Text(
+                text = if (game.soundOn) "🔊" else "🔇",
+                fontSize = 28.sp,
+                modifier = Modifier.pointerInput(Unit) {
+                    awaitPointerEventScope {
+                        while (true) {
+                            val ev = awaitPointerEvent()
+                            if (ev.changes.any { it.pressed }) {
+                                game.soundOn = !game.soundOn
+                            }
+                        }
+                    }
+                }
+            )
         }
 
         if (!started) {
@@ -315,8 +522,9 @@ fun GameScreen() {
                 Text("SWIPE UP to start", color = Color.White,
                     fontSize = 20.sp, fontWeight = FontWeight.Medium)
                 Spacer(Modifier.height(12.dp))
-                Text("← →  смена полосы", color = Color(0xFFAAAAAA), fontSize = 16.sp)
-                Text("↑  прыжок через барьер", color = Color(0xFFAAAAAA), fontSize = 16.sp)
+                Text("← → смена полосы", color = Color(0xFFAAAAAA), fontSize = 16.sp)
+                Text("↑ прыжок", color = Color(0xFFAAAAAA), fontSize = 16.sp)
+                Text("↓ подкат под перекладиной", color = Color(0xFFAAAAAA), fontSize = 16.sp)
             }
         }
 
@@ -339,7 +547,6 @@ fun GameScreen() {
         }
     }
 }
-
 fun DrawScope.drawGame(game: Game) {
     val W = size.width
     val H = size.height
@@ -472,7 +679,8 @@ fun DrawScope.drawGame(game: Game) {
         drawLine(glowColor.copy(alpha = 0.5f), n, f, W * 0.016f)
         drawLine(glowColor, n, f, W * 0.008f)
     }
-        data class Item(val z: Float, val draw: () -> Unit)
+
+    data class Item(val z: Float, val draw: () -> Unit)
     val items = mutableListOf<Item>()
 
     for (o in game.obstacles) {
@@ -480,50 +688,70 @@ fun DrawScope.drawGame(game: Game) {
         val (pos, scale) = proj(o.z, o.lane - 1f)
         val s = W * 0.22f * scale
         items.add(Item(o.z) {
-            if (o.height < 2f) {
-                val w = s; val h = s * 0.5f
-                drawOval(Color.Black.copy(alpha = 0.5f),
-                    Offset(pos.x - w * 0.55f, pos.y - h * 0.15f), Size(w * 1.1f, h * 0.4f))
-                drawRoundRect(
-                    Brush.verticalGradient(listOf(Color(0xFFFFAA00), Color(0xFFCC5500))),
-                    Offset(pos.x - w / 2, pos.y - h), Size(w, h), CornerRadius(h * 0.15f))
-                for (i in 0 until 4) {
-                    val sx = pos.x - w / 2 + (w / 4) * i + w / 4 * 0.2f
-                    drawRect(Color.Black.copy(alpha = 0.6f),
-                        Offset(sx, pos.y - h * 0.85f), Size(w / 4 * 0.5f, h * 0.6f))
+            when (o.type) {
+                ObstacleType.OVERHEAD_BAR -> {
+                    val w = s * 1.0f
+                    val h = s * 0.18f
+                    val barY = pos.y - s * 1.2f
+                    drawRect(Color(0xFF666666),
+                        Offset(pos.x - w * 0.55f, barY), Size(w * 0.06f, s * 1.2f))
+                    drawRect(Color(0xFF666666),
+                        Offset(pos.x + w * 0.49f, barY), Size(w * 0.06f, s * 1.2f))
+                    drawRoundRect(
+                        Brush.verticalGradient(listOf(Color(0xFFFFDD00), Color(0xFFAA7700))),
+                        Offset(pos.x - w / 2, barY), Size(w, h), CornerRadius(h * 0.3f))
+                    for (i in 0 until 6) {
+                        val sx = pos.x - w / 2 + (w / 6) * i + w / 6 * 0.2f
+                        drawRect(Color.Black.copy(alpha = 0.5f),
+                            Offset(sx, barY + h * 0.15f), Size(w / 6 * 0.4f, h * 0.7f))
+                    }
                 }
-                drawLine(Color.White.copy(alpha = 0.5f),
-                    Offset(pos.x - w * 0.4f, pos.y - h * 0.95f),
-                    Offset(pos.x + w * 0.4f, pos.y - h * 0.95f), 2f)
-            } else {
-                val w = s * 0.85f; val h = s * 2.3f
-                drawOval(Color.Black.copy(alpha = 0.55f),
-                    Offset(pos.x - w * 0.8f, pos.y - h * 0.1f), Size(w * 1.6f, h * 0.28f))
-                drawRoundRect(
-                    Brush.verticalGradient(listOf(Color(0xFFAA1111), Color(0xFF550000))),
-                    Offset(pos.x - w / 2, pos.y - h), Size(w, h), CornerRadius(w * 0.12f))
-                drawRoundRect(Color(0xFFDD3333),
-                    Offset(pos.x - w / 2, pos.y - h), Size(w, h * 0.08f), CornerRadius(w * 0.12f))
-                val winH = h * 0.18f
-                for (i in 0 until 4) {
-                    val wy = pos.y - h * 0.88f + winH * 1.4f * i
-                    drawRoundRect(Color(0xFF0A1A2A),
-                        Offset(pos.x - w * 0.35f, wy), Size(w * 0.7f, winH), CornerRadius(4f))
-                    drawRoundRect(Color(0xFF00AAFF).copy(alpha = 0.35f),
-                        Offset(pos.x - w * 0.3f, wy + winH * 0.15f),
-                        Size(w * 0.25f, winH * 0.5f), CornerRadius(2f))
+                ObstacleType.LOW_BARRIER -> {
+                    val w = s; val h = s * 0.5f
+                    drawOval(Color.Black.copy(alpha = 0.5f),
+                        Offset(pos.x - w * 0.55f, pos.y - h * 0.15f), Size(w * 1.1f, h * 0.4f))
+                    drawRoundRect(
+                        Brush.verticalGradient(listOf(Color(0xFFFFAA00), Color(0xFFCC5500))),
+                        Offset(pos.x - w / 2, pos.y - h), Size(w, h), CornerRadius(h * 0.15f))
+                    for (i in 0 until 4) {
+                        val sx = pos.x - w / 2 + (w / 4) * i + w / 4 * 0.2f
+                        drawRect(Color.Black.copy(alpha = 0.6f),
+                            Offset(sx, pos.y - h * 0.85f), Size(w / 4 * 0.5f, h * 0.6f))
+                    }
+                    drawLine(Color.White.copy(alpha = 0.5f),
+                        Offset(pos.x - w * 0.4f, pos.y - h * 0.95f),
+                        Offset(pos.x + w * 0.4f, pos.y - h * 0.95f), 2f)
                 }
-                drawRect(Color(0xFFFFDD00),
-                    Offset(pos.x - w / 2, pos.y - h * 0.18f), Size(w, h * 0.06f))
-                val lightAlpha = 0.6f + 0.4f * dn
-                drawCircle(Color(0xFFFFFFAA).copy(alpha = 0.5f * lightAlpha),
-                    w * 0.15f, Offset(pos.x - w * 0.25f, pos.y - h * 0.05f))
-                drawCircle(Color(0xFFFFFFAA).copy(alpha = 0.5f * lightAlpha),
-                    w * 0.15f, Offset(pos.x + w * 0.25f, pos.y - h * 0.05f))
-                drawCircle(Color.White, w * 0.07f, Offset(pos.x - w * 0.25f, pos.y - h * 0.05f))
-                drawCircle(Color.White, w * 0.07f, Offset(pos.x + w * 0.25f, pos.y - h * 0.05f))
-                drawCircle(Color(0xFF111111), w * 0.1f, Offset(pos.x - w * 0.3f, pos.y - h * 0.02f))
-                drawCircle(Color(0xFF111111), w * 0.1f, Offset(pos.x + w * 0.3f, pos.y - h * 0.02f))
+                ObstacleType.HIGH_TRAIN -> {
+                    val w = s * 0.85f; val h = s * 2.3f
+                    drawOval(Color.Black.copy(alpha = 0.55f),
+                        Offset(pos.x - w * 0.8f, pos.y - h * 0.1f), Size(w * 1.6f, h * 0.28f))
+                    drawRoundRect(
+                        Brush.verticalGradient(listOf(Color(0xFFAA1111), Color(0xFF550000))),
+                        Offset(pos.x - w / 2, pos.y - h), Size(w, h), CornerRadius(w * 0.12f))
+                    drawRoundRect(Color(0xFFDD3333),
+                        Offset(pos.x - w / 2, pos.y - h), Size(w, h * 0.08f), CornerRadius(w * 0.12f))
+                    val winH = h * 0.18f
+                    for (i in 0 until 4) {
+                        val wy = pos.y - h * 0.88f + winH * 1.4f * i
+                        drawRoundRect(Color(0xFF0A1A2A),
+                            Offset(pos.x - w * 0.35f, wy), Size(w * 0.7f, winH), CornerRadius(4f))
+                        drawRoundRect(Color(0xFF00AAFF).copy(alpha = 0.35f),
+                            Offset(pos.x - w * 0.3f, wy + winH * 0.15f),
+                            Size(w * 0.25f, winH * 0.5f), CornerRadius(2f))
+                    }
+                    drawRect(Color(0xFFFFDD00),
+                        Offset(pos.x - w / 2, pos.y - h * 0.18f), Size(w, h * 0.06f))
+                    val lightAlpha = 0.6f + 0.4f * dn
+                    drawCircle(Color(0xFFFFFFAA).copy(alpha = 0.5f * lightAlpha),
+                        w * 0.15f, Offset(pos.x - w * 0.25f, pos.y - h * 0.05f))
+                    drawCircle(Color(0xFFFFFFAA).copy(alpha = 0.5f * lightAlpha),
+                        w * 0.15f, Offset(pos.x + w * 0.25f, pos.y - h * 0.05f))
+                    drawCircle(Color.White, w * 0.07f, Offset(pos.x - w * 0.25f, pos.y - h * 0.05f))
+                    drawCircle(Color.White, w * 0.07f, Offset(pos.x + w * 0.25f, pos.y - h * 0.05f))
+                    drawCircle(Color(0xFF111111), w * 0.1f, Offset(pos.x - w * 0.3f, pos.y - h * 0.02f))
+                    drawCircle(Color(0xFF111111), w * 0.1f, Offset(pos.x + w * 0.3f, pos.y - h * 0.02f))
+                }
             }
         })
     }
@@ -550,6 +778,33 @@ fun DrawScope.drawGame(game: Game) {
         })
     }
 
+    for (p in game.powerUps) {
+        if (p.collected || p.z < -1f || p.z > FAR_Z) continue
+        val (pos, scale) = proj(p.z, p.lane - 1f)
+        val r = W * 0.065f * scale
+        val pulse = 0.8f + 0.2f * sin(game.time * 6f)
+        items.add(Item(p.z) {
+            val color = if (p.type == PowerType.SHIELD) Color(0xFF00AAFF) else Color(0xFFFF33AA)
+            drawCircle(color.copy(alpha = 0.25f), r * 2.2f * pulse, Offset(pos.x, pos.y - r * 1.5f))
+            drawCircle(color.copy(alpha = 0.5f), r * 1.4f * pulse, Offset(pos.x, pos.y - r * 1.5f))
+            if (p.type == PowerType.SHIELD) {
+                val path = Path().apply {
+                    moveTo(pos.x, pos.y - r * 2.4f)
+                    lineTo(pos.x + r, pos.y - r * 1.5f)
+                    lineTo(pos.x, pos.y - r * 0.6f)
+                    lineTo(pos.x - r, pos.y - r * 1.5f)
+                    close()
+                }
+                drawPath(path, color)
+                drawPath(path, Color.White, style = androidx.compose.ui.graphics.drawscope.Stroke(2f))
+            } else {
+                drawCircle(color, r, Offset(pos.x, pos.y - r * 1.5f))
+                drawCircle(Color.White, r * 0.5f, Offset(pos.x, pos.y - r * 1.5f))
+                drawRect(color, Offset(pos.x - r * 0.15f, pos.y - r * 1.8f), Size(r * 0.3f, r * 0.6f))
+            }
+        })
+    }
+
     for (p in game.particles) {
         val (pos, scale) = proj(PLAYER_Z, p.x)
         val lifeRatio = (p.life / p.maxLife).coerceIn(0f, 1f)
@@ -563,16 +818,25 @@ fun DrawScope.drawGame(game: Game) {
     val py = pPos.y - jumpPx
     val ps = W * 0.19f * pScale
     val legSwing = sin(game.runPhase) * if (game.onGround) 1f else 0.3f
+    val slideScale = if (game.isSliding) 0.5f else 1f
 
     items.add(Item(PLAYER_Z) {
         val shadowA = (1f - game.playerY * 0.4f).coerceIn(0.15f, 0.55f)
         drawOval(Color.Black.copy(alpha = shadowA),
             Offset(pPos.x - ps * 0.5f, pPos.y - ps * 0.1f), Size(ps, ps * 0.3f))
 
+        if (game.shieldTime > 0f) {
+            val auraAlpha = 0.3f + 0.2f * sin(game.time * 6f)
+            drawCircle(Color(0xFF00AAFF).copy(alpha = auraAlpha),
+                ps * 1.4f, Offset(pPos.x, py - ps * 0.9f))
+            drawCircle(Color(0xFF00AAFF), ps * 1.4f, Offset(pPos.x, py - ps * 0.9f),
+                style = androidx.compose.ui.graphics.drawscope.Stroke(2f))
+        }
+
         val leanX = game.lean * ps * 0.15f
 
         val legTop = py - ps * 0.3f
-        val legH = ps * 0.35f
+        val legH = ps * 0.35f * slideScale
         val legW = ps * 0.22f
         drawRoundRect(Color(0xFF003366),
             Offset(pPos.x - ps * 0.28f + legSwing * ps * 0.1f + leanX, legTop),
@@ -587,19 +851,21 @@ fun DrawScope.drawGame(game: Game) {
             Offset(pPos.x + ps * 0.04f - legSwing * ps * 0.1f + leanX, legTop + legH * 0.75f),
             Size(legW * 1.1f, legH * 0.3f), CornerRadius(legH * 0.1f))
 
+        val bodyH = ps * 0.85f * slideScale
+        val bodyY = py - bodyH
         drawRoundRect(
             Brush.verticalGradient(listOf(Color(0xFF00CCFF), Color(0xFF0066AA))),
-            Offset(pPos.x - ps * 0.35f + leanX, py - ps),
-            Size(ps * 0.7f, ps * 0.85f),
-            CornerRadius(ps * 0.18f)
+            Offset(pPos.x - ps * 0.35f + leanX, bodyY),
+            Size(ps * 0.7f, bodyH),
+            CornerRadius(ps * 0.18f * slideScale)
         )
         drawRect(Color(0xFFFF00FF),
-            Offset(pPos.x - ps * 0.35f + leanX, py - ps * 0.65f),
+            Offset(pPos.x - ps * 0.35f + leanX, bodyY + bodyH * 0.25f),
             Size(ps * 0.7f, ps * 0.08f))
 
-        val armH = ps * 0.45f
+        val armH = ps * 0.45f * slideScale
         val armW = ps * 0.16f
-        val armY = py - ps * 0.85f
+        val armY = bodyY - armH * 0.3f
         drawRoundRect(Color(0xFF00CCFF),
             Offset(pPos.x - ps * 0.48f + leanX, armY + legSwing * ps * 0.1f),
             Size(armW, armH), CornerRadius(armW * 0.5f))
@@ -607,16 +873,28 @@ fun DrawScope.drawGame(game: Game) {
             Offset(pPos.x + ps * 0.32f + leanX, armY - legSwing * ps * 0.1f),
             Size(armW, armH), CornerRadius(armW * 0.5f))
 
-        drawCircle(Color(0xFFFFDDBB), ps * 0.24f, Offset(pPos.x + leanX, py - ps * 1.15f))
+        val headY = if (game.isSliding) py - ps * 0.7f else py - ps * 1.15f
+        drawCircle(Color(0xFFFFDDBB), ps * 0.24f * slideScale, Offset(pPos.x + leanX, headY))
         drawRoundRect(Color(0xFF222222),
-            Offset(pPos.x - ps * 0.24f + leanX, py - ps * 1.4f),
-            Size(ps * 0.48f, ps * 0.18f), CornerRadius(ps * 0.08f))
-        drawCircle(Color.Black, ps * 0.03f, Offset(pPos.x - ps * 0.08f + leanX, py - ps * 1.16f))
-        drawCircle(Color.Black, ps * 0.03f, Offset(pPos.x + ps * 0.08f + leanX, py - ps * 1.16f))
+            Offset(pPos.x - ps * 0.24f * slideScale + leanX, headY - ps * 0.25f * slideScale),
+            Size(ps * 0.48f * slideScale, ps * 0.18f * slideScale),
+            CornerRadius(ps * 0.08f * slideScale))
+        drawCircle(Color.Black, ps * 0.03f * slideScale,
+            Offset(pPos.x - ps * 0.08f * slideScale + leanX, headY))
+        drawCircle(Color.Black, ps * 0.03f * slideScale,
+            Offset(pPos.x + ps * 0.08f * slideScale + leanX, headY))
     })
 
     items.sortByDescending { it.z }
     for (it in items) it.draw()
+
+    // Дождь поверх всего
+    for (d in game.rain) {
+        val dropY = ((d.y + game.time * d.speed * 0.5f) % 1f) * H
+        drawLine(Color(0xFF88AAFF).copy(alpha = 0.4f),
+            Offset(d.x * W, dropY),
+            Offset(d.x * W - 6f, dropY + d.len * H), 1.5f, StrokeCap.Round)
+    }
 
     for (s in game.speedLines) {
         val lineX = s.x * W
