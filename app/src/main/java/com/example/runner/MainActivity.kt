@@ -21,7 +21,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.DrawScope
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -34,18 +33,18 @@ import kotlin.math.min
 import kotlin.math.sin
 import kotlin.random.Random
 
-// ───────────────────────────── Константы ─────────────────────────────
 private const val PLAYER_Z = 4f
 private const val FAR_Z = 90f
 private const val FOCAL = 6f
 private const val LANE_COUNT = 3
 private const val LANE_SPREAD = 0.28f
 
-// ───────────────────────────── Модели ─────────────────────────────
 data class Obstacle(var lane: Int, var z: Float, var height: Float, var passed: Boolean = false)
 data class Coin(var lane: Int, var z: Float, var collected: Boolean = false)
-data class Particle(var x: Float, var y: Float, var vx: Float, var vy: Float, var life: Float, var color: Color)
+data class Particle(var x: Float, var y: Float, var vx: Float, var vy: Float, var life: Float, var maxLife: Float, var color: Color, var size: Float)
 data class Star(var x: Float, var y: Float, var size: Float, var twinkle: Float)
+data class SpeedLine(var x: Float, var y: Float, var len: Float, var speed: Float, var alpha: Float)
+data class Building(var x: Float, var w: Float, var h: Float, var layer: Int, var windowPhase: Float)
 
 class Game {
     var playerLane = 1
@@ -53,79 +52,104 @@ class Game {
     var playerY = 0f
     var playerVy = 0f
     var onGround = true
-    var lean = 0f              // наклон при смене полосы
-    var runPhase = 0f          // фаза бега (для ног)
+    var lean = 0f
+    var runPhase = 0f
+    var jumpRotation = 0f
 
     val obstacles = mutableListOf<Obstacle>()
     val coins = mutableListOf<Coin>()
     val particles = mutableListOf<Particle>()
     val stars = mutableListOf<Star>()
+    val speedLines = mutableListOf<SpeedLine>()
+    val buildings = mutableListOf<Building>()
 
     var speed = 30f
     var distance = 0f
     var score = 0
     var gameOver = false
     var bestScore = 0
-    var shake = 0f             // тряска экрана
-    var scorePulse = 0f        // пульсация счёта
-    var flash = 0f             // вспышка при game over
-    var time = 0f              // общее время для анимаций
-    var streak = 0             // монеты подряд
+    var shake = 0f
+    var scorePulse = 0f
+    var flash = 0f
+    var time = 0f
+    var streak = 0
+    var dayNight = 0f
 
     private var spawnTimer = 0f
     private var coinTimer = 0f
 
     init {
-        // Звёзды на небе
-        repeat(60) {
+        repeat(80) {
             stars.add(Star(Random.nextFloat(), Random.nextFloat() * 0.32f,
-                1f + Random.nextFloat() * 2f, Random.nextFloat() * 6.28f))
+                1f + Random.nextFloat() * 2.5f, Random.nextFloat() * 6.28f))
+        }
+        repeat(24) {
+            val layer = it % 3
+            buildings.add(Building(Random.nextFloat(), 0.06f + Random.nextFloat() * 0.08f,
+                0.08f + Random.nextFloat() * 0.16f + layer * 0.04f, layer, Random.nextFloat() * 6.28f))
         }
     }
 
     fun reset() {
         playerLane = 1; playerX = 1f
         playerY = 0f; playerVy = 0f; onGround = true
-        obstacles.clear(); coins.clear(); particles.clear()
+        obstacles.clear(); coins.clear(); particles.clear(); speedLines.clear()
         speed = 30f; distance = 0f; score = 0
         gameOver = false; spawnTimer = 0f; coinTimer = 0f
         shake = 0f; scorePulse = 0f; flash = 0f; streak = 0
+        lean = 0f; jumpRotation = 0f
     }
 
-    fun jump() { if (onGround && !gameOver) { playerVy = 15f; onGround = false } }
+    fun jump() {
+        if (onGround && !gameOver) { playerVy = 15f; onGround = false; jumpRotation = 0f }
+    }
     fun moveLeft() { if (!gameOver && playerLane > 0) { playerLane--; lean = -1f } }
     fun moveRight() { if (!gameOver && playerLane < LANE_COUNT - 1) { playerLane++; lean = 1f } }
-
-    fun update(dt: Float) {
+        fun update(dt: Float) {
         time += dt
+        dayNight = (sin(time * 0.08f) * 0.5f + 0.5f)
+
         if (gameOver) {
             shake = max(0f, shake - dt * 3f)
             flash = max(0f, flash - dt * 2f)
+            updateParticles(dt)
             return
         }
 
-        speed = 30f + min(distance * 0.05f, 45f)
+        speed = 30f + min(distance * 0.05f, 55f)
         distance += speed * dt
         score = max(score, distance.toInt())
-        runPhase += dt * speed * 0.4f
+        runPhase += dt * speed * 0.45f
 
         playerX += (playerLane - playerX) * min(1f, dt * 15f)
-        lean += (0f - lean) * min(1f, dt * 10f)
+        lean += (0f - lean) * min(1f, dt * 9f)
         scorePulse = max(0f, scorePulse - dt * 4f)
         shake = max(0f, shake - dt * 4f)
 
         if (!onGround) {
             playerY += playerVy * dt
             playerVy -= 50f * dt
+            jumpRotation += dt * 8f
             if (playerY <= 0f) {
                 playerY = 0f; playerVy = 0f; onGround = true
-                // облачко пыли при приземлении
-                repeat(6) {
-                    particles.add(Particle(0f, 0f, Random.nextFloat() * 0.6f - 0.3f,
-                        -Random.nextFloat() * 0.5f, 0.4f, Color(0xFFAAAAAA)))
+                repeat(8) {
+                    particles.add(Particle(0f, 0f, Random.nextFloat() * 0.8f - 0.4f,
+                        -Random.nextFloat() * 0.6f, 0.4f, 0.4f, Color(0xFFAAAAAA), 1f))
                 }
             }
         }
+
+        if (speed > 45f && Random.nextFloat() < dt * 12f) {
+            speedLines.add(SpeedLine(Random.nextFloat(), Random.nextFloat(),
+                0.1f + Random.nextFloat() * 0.15f, 2f + Random.nextFloat() * 2f, 0.5f))
+        }
+        val slRm = mutableListOf<SpeedLine>()
+        for (s in speedLines) {
+            s.y += s.speed * dt * 0.8f
+            s.alpha -= dt * 1.5f
+            if (s.alpha <= 0f || s.y > 1f) slRm.add(s)
+        }
+        speedLines.removeAll(slRm)
 
         val obsRm = mutableListOf<Obstacle>()
         for (o in obstacles) {
@@ -137,9 +161,10 @@ class Game {
                     bestScore = max(bestScore, score)
                     shake = 1f
                     flash = 1f
-                    repeat(20) {
+                    repeat(30) {
                         particles.add(Particle(playerX - 1f, 0f,
-                            Random.nextFloat() * 1.2f - 0.6f, -Random.nextFloat(), 0.8f, Color(0xFFFF5533)))
+                            Random.nextFloat() * 1.4f - 0.7f, -Random.nextFloat() * 1.2f,
+                            0.9f, 0.9f, Color(0xFFFF5533), 1.5f))
                     }
                 }
             }
@@ -158,17 +183,27 @@ class Game {
                 streak++
                 score += 10 + min(streak, 10) * 2
                 scorePulse = 1f
-                // искры от монеты
-                repeat(10) {
+                repeat(14) {
                     particles.add(Particle(c.lane - 1f, -0.5f,
-                        Random.nextFloat() * 0.8f - 0.4f, -Random.nextFloat() * 0.8f, 0.5f, Color(0xFFFFD700)))
+                        Random.nextFloat() * 1f - 0.5f, -Random.nextFloat() * 1f,
+                        0.6f, 0.6f, Color(0xFFFFD700), 1.2f))
                 }
                 coinRm.add(c)
             }
         }
         coins.removeAll(coinRm)
 
-        // Частицы
+        updateParticles(dt)
+
+        if (coins.none { it.z < PLAYER_Z - 2f && !it.collected }) streak = 0
+
+        spawnTimer -= dt
+        if (spawnTimer <= 0f) { spawnObstacle(); spawnTimer = max(0.7f, 1.6f - distance / 800f) }
+        coinTimer -= dt
+        if (coinTimer <= 0f) { spawnCoin(); coinTimer = 0.6f + Random.nextFloat() * 0.5f }
+    }
+
+    private fun updateParticles(dt: Float) {
         val partRm = mutableListOf<Particle>()
         for (p in particles) {
             p.x += p.vx * dt
@@ -178,14 +213,6 @@ class Game {
             if (p.life <= 0f) partRm.add(p)
         }
         particles.removeAll(partRm)
-
-        // Если монету не собрали — сбрасываем серию
-        if (coins.none { it.z < PLAYER_Z - 2f && !it.collected }) streak = 0
-
-        spawnTimer -= dt
-        if (spawnTimer <= 0f) { spawnObstacle(); spawnTimer = max(0.7f, 1.6f - distance / 800f) }
-        coinTimer -= dt
-        if (coinTimer <= 0f) { spawnCoin(); coinTimer = 0.6f + Random.nextFloat() * 0.5f }
     }
 
     private fun spawnObstacle() {
@@ -205,8 +232,6 @@ class Game {
         coins.add(Coin(lane, z))
     }
 }
-
-// ───────────────────────────── Activity ─────────────────────────────
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -266,7 +291,6 @@ fun GameScreen() {
             drawGame(game)
         }
 
-        // HUD
         Column(
             Modifier.align(Alignment.TopCenter).padding(top = 48.dp),
             horizontalAlignment = Alignment.CenterHorizontally
@@ -274,11 +298,11 @@ fun GameScreen() {
             Text("SCORE", color = Color(0xFFFFAA00), fontSize = 14.sp,
                 fontWeight = FontWeight.Bold, textAlign = TextAlign.Center)
             Text("${game.score}", color = Color.White,
-                fontSize = (36 + game.scorePulse * 8).sp,
+                fontSize = (36 + game.scorePulse * 10).sp,
                 fontWeight = FontWeight.Bold, textAlign = TextAlign.Center)
             if (game.streak >= 2) {
                 Text("x${game.streak}", color = Color(0xFFFFD700),
-                    fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                    fontSize = 18.sp, fontWeight = FontWeight.Bold)
             }
         }
 
@@ -316,14 +340,14 @@ fun GameScreen() {
     }
 }
 
-// ───────────────────────────── Отрисовка ─────────────────────────────
 fun DrawScope.drawGame(game: Game) {
     val W = size.width
     val H = size.height
     val horizonY = H * 0.32f
     val cx = W / 2f
-    val shakeX = (Random.nextFloat() - 0.5f) * game.shake * 30f
-    val shakeY = (Random.nextFloat() - 0.5f) * game.shake * 30f
+    val dn = game.dayNight
+    val shakeX = (Random.nextFloat() - 0.5f) * game.shake * 35f
+    val shakeY = (Random.nextFloat() - 0.5f) * game.shake * 35f
 
     fun proj(z: Float, lane: Float): Pair<Offset, Float> {
         val scale = FOCAL / (z + FOCAL)
@@ -332,71 +356,98 @@ fun DrawScope.drawGame(game: Game) {
         return Offset(x + shakeX, y + shakeY) to scale
     }
 
-    // Небо — градиент
+    fun lerp(a: Color, b: Color, t: Float): Color {
+        return Color(
+            a.red + (b.red - a.red) * t,
+            a.green + (b.green - a.green) * t,
+            a.blue + (b.blue - a.blue) * t,
+            a.alpha + (b.alpha - a.alpha) * t
+        )
+    }
+
+    val skyTop = lerp(Color(0xFF1A3A6A), Color(0xFF05051A), dn)
+    val skyMid = lerp(Color(0xFF4A6A9A), Color(0xFF1A0F3A), dn)
+    val skyHorizon = lerp(Color(0xFFFF9966), Color(0xFF3A1A6A), dn)
+    val groundColor = lerp(Color(0xFF4A4A5A), Color(0xFF12082A), dn)
+    val groundFar = lerp(Color(0xFF2A2A3A), Color(0xFF05050F), dn)
+    val roadColor = lerp(Color(0xFF55556A), Color(0xFF22223A), dn)
+
     drawRect(
-        Brush.verticalGradient(
-            listOf(Color(0xFF05051A), Color(0xFF1A0F3A), Color(0xFF3A1A6A), Color(0xFF6A2A8A)),
-            0f, horizonY
-        ), Offset.Zero, Size(W, horizonY)
+        Brush.verticalGradient(listOf(skyTop, skyMid, skyHorizon), 0f, horizonY),
+        Offset.Zero, Size(W, horizonY)
     )
 
-    // Звёзды (мерцают)
-    for (s in game.stars) {
-        val alpha = 0.4f + 0.6f * abs(sin(game.time * 2f + s.twinkle))
-        drawCircle(Color.White.copy(alpha = alpha), s.size, Offset(s.x * W, s.y * H))
-    }
+    val sunX = W * 0.75f
+    val sunY = horizonY * (0.4f + 0.2f * dn)
+    val sunColor = lerp(Color(0xFFFFEE88), Color(0xFFFFF4C0), dn)
+    drawCircle(sunColor.copy(alpha = 0.15f), W * 0.12f, Offset(sunX, sunY))
+    drawCircle(sunColor, W * 0.06f, Offset(sunX, sunY))
 
-    // Луна
-    val moonX = W * 0.82f
-    val moonY = horizonY * 0.35f
-    drawCircle(Color(0xFFFFF4C0).copy(alpha = 0.15f), W * 0.09f, Offset(moonX, moonY))
-    drawCircle(Color(0xFFFFF4C0), W * 0.05f, Offset(moonX, moonY))
-    drawCircle(Color(0xFFE8DC90), W * 0.02f, Offset(moonX + W * 0.015f, moonY - W * 0.01f))
-
-    // Силуэт города
-    val skyline = Path().apply {
-        moveTo(0f, horizonY + shakeY)
-        var x = 0f; var i = 0
-        while (x < W) {
-            val bh = (15f + (i * 37 % 50)) * H / 1000f
-            val bw = 15f + (i * 23 % 30)
-            lineTo(x + shakeX, horizonY - bh + shakeY)
-            lineTo(x + bw + shakeX, horizonY - bh + shakeY)
-            lineTo(x + bw + shakeX, horizonY + shakeY)
-            x += bw; i++
+    if (dn > 0.3f) {
+        for (s in game.stars) {
+            val alpha = ((dn - 0.3f) / 0.7f) * (0.4f + 0.6f * abs(sin(game.time * 2f + s.twinkle)))
+            drawCircle(Color.White.copy(alpha = alpha), s.size, Offset(s.x * W, s.y * H))
         }
-        lineTo(W + shakeX, horizonY + shakeY); close()
     }
-    drawPath(skyline, Color(0xFF12082A))
 
-    // Окна в городе (мигают)
-    var i = 0; var x = 10f
-    while (x < W) {
-        val bw = 15f + (i * 23 % 30)
-        val bh = (15f + (i * 37 % 50)) * H / 1000f
-        if ((i + (game.time * 2).toInt()) % 3 == 0) {
-            drawRect(Color(0xFFFFD700).copy(alpha = 0.5f),
-                Offset(x + 4 + shakeX, horizonY - bh + 5 + shakeY), Size(4f, 5f))
+    for (b in game.buildings) {
+        val layerSpeed = 0.02f + b.layer * 0.015f
+        val offset = (game.distance * layerSpeed) % 1f
+        var bx = ((b.x - offset + 1f) % 1f) * W
+        if (bx > W) bx -= W
+        val bh = b.h * horizonY
+        val bw = b.w * W
+        val layerAlpha = 0.4f + b.layer * 0.2f
+        val buildingColor = lerp(Color(0xFF2A2A4A), Color(0xFF0F0A22), dn)
+        drawRect(buildingColor.copy(alpha = layerAlpha),
+            Offset(bx + shakeX, horizonY - bh + shakeY), Size(bw, bh))
+        val cols = (bw / 8f).toInt().coerceAtLeast(1)
+        val rows = (bh / 12f).toInt().coerceAtLeast(1)
+        for (r in 0 until rows) {
+            for (c in 0 until cols) {
+                val lit = ((r * 7 + c * 13 + (b.windowPhase * 10).toInt() + (game.time * 1.5f).toInt()) % 5) == 0
+                if (lit) {
+                    val wx = bx + 4 + c * 8 + shakeX
+                    val wy = horizonY - bh + 6 + r * 12 + shakeY
+                    val winColor = lerp(Color(0xFFFFDD88).copy(alpha = 0.6f),
+                        Color(0xFFFFD700).copy(alpha = 0.7f), dn)
+                    drawRect(winColor, Offset(wx, wy), Size(4f, 6f))
+                }
+            }
         }
-        x += bw; i++
     }
 
-    // Земля
     drawRect(
-        Brush.verticalGradient(listOf(Color(0xFF12082A), Color(0xFF05050F)), horizonY, H),
+        Brush.verticalGradient(
+            listOf(Color.Transparent, lerp(Color(0xFFAA99BB).copy(alpha = 0.3f),
+                Color(0xFF4433AA).copy(alpha = 0.4f), dn), Color.Transparent),
+            horizonY - H * 0.08f, horizonY + H * 0.04f
+        ),
+        Offset(0f, horizonY - H * 0.08f), Size(W, H * 0.12f)
+    )
+
+    drawRect(
+        Brush.verticalGradient(listOf(groundColor, groundFar), horizonY, H),
         Offset(0f, horizonY), Size(W, H - horizonY)
     )
 
-    // Дорога
     val halfW = 1.5f
     val (nl, _) = proj(0f, -halfW); val (nr, _) = proj(0f, halfW)
     val (fl, _) = proj(FAR_Z, -halfW); val (fr, _) = proj(FAR_Z, halfW)
-    drawPath(Path().apply {
+    val roadPath = Path().apply {
         moveTo(nl.x, nl.y); lineTo(nr.x, nr.y)
         lineTo(fr.x, fr.y); lineTo(fl.x, fl.y); close()
-    }, Color(0xFF22223A))
+    }
+    drawPath(roadPath, roadColor)
 
-    // Бегущие линии дороги (штрихи)
+    for (i in 0 until 3) {
+        val z = 5f + i * 20f
+        val (pl, _) = proj(z, -halfW * 0.85f)
+        val (pr, _) = proj(z, halfW * 0.85f)
+        drawLine(lerp(Color.White.copy(alpha = 0.08f), Color(0xFF00AAFF).copy(alpha = 0.15f), dn),
+            pl, pr, W * 0.02f)
+    }
+
     val dashLen = 4f
     val dashOffset = (game.distance % dashLen)
     var z = dashOffset - dashLen
@@ -407,22 +458,21 @@ fun DrawScope.drawGame(game: Game) {
             for (off in listOf(-0.5f, 0.5f)) {
                 val (p1, _) = proj(z1, off)
                 val (p2, _) = proj(z2, off)
-                drawLine(Color(0xFFFFAA00).copy(alpha = 0.7f), p1, p2,
+                drawLine(Color(0xFFFFAA00).copy(alpha = 0.75f), p1, p2,
                     (W * 0.008f).coerceAtLeast(1.5f), StrokeCap.Round)
             }
         }
         z += dashLen
     }
 
-    // Бордюры с свечением
     for (off in listOf(-halfW, halfW)) {
         val (n, _) = proj(0f, off); val (f, _) = proj(FAR_Z, off)
-        drawLine(Color(0xFFFF00FF).copy(alpha = 0.3f), n, f, W * 0.025f)
-        drawLine(Color(0xFFFF44FF), n, f, W * 0.01f)
+        val glowColor = lerp(Color(0xFFFF00FF), Color(0xFF00FFFF), dn)
+        drawLine(glowColor.copy(alpha = 0.25f), n, f, W * 0.028f)
+        drawLine(glowColor.copy(alpha = 0.5f), n, f, W * 0.016f)
+        drawLine(glowColor, n, f, W * 0.008f)
     }
-
-    // ── Объекты
-    data class Item(val z: Float, val draw: () -> Unit)
+        data class Item(val z: Float, val draw: () -> Unit)
     val items = mutableListOf<Item>()
 
     for (o in game.obstacles) {
@@ -431,50 +481,49 @@ fun DrawScope.drawGame(game: Game) {
         val s = W * 0.22f * scale
         items.add(Item(o.z) {
             if (o.height < 2f) {
-                // Низкий барьер (прыжок)
                 val w = s; val h = s * 0.5f
                 drawOval(Color.Black.copy(alpha = 0.5f),
                     Offset(pos.x - w * 0.55f, pos.y - h * 0.15f), Size(w * 1.1f, h * 0.4f))
-                // тень + корпус
-                drawRoundRect(Color(0xFFCC5500),
+                drawRoundRect(
+                    Brush.verticalGradient(listOf(Color(0xFFFFAA00), Color(0xFFCC5500))),
                     Offset(pos.x - w / 2, pos.y - h), Size(w, h), CornerRadius(h * 0.15f))
-                drawRoundRect(Color(0xFFFFAA00),
-                    Offset(pos.x - w / 2, pos.y - h), Size(w, h * 0.3f), CornerRadius(h * 0.15f))
-                // полосы
                 for (i in 0 until 4) {
                     val sx = pos.x - w / 2 + (w / 4) * i + w / 4 * 0.2f
                     drawRect(Color.Black.copy(alpha = 0.6f),
                         Offset(sx, pos.y - h * 0.85f), Size(w / 4 * 0.5f, h * 0.6f))
                 }
-                // блик
-                drawLine(Color.White.copy(alpha = 0.4f),
+                drawLine(Color.White.copy(alpha = 0.5f),
                     Offset(pos.x - w * 0.4f, pos.y - h * 0.95f),
                     Offset(pos.x + w * 0.4f, pos.y - h * 0.95f), 2f)
             } else {
-                // Высокий вагон (обход)
-                val w = s * 0.8f; val h = s * 2.2f
-                drawOval(Color.Black.copy(alpha = 0.5f),
-                    Offset(pos.x - w * 0.75f, pos.y - h * 0.1f), Size(w * 1.5f, h * 0.25f))
-                // корпус
-                drawRoundRect(Color(0xFF7A0000),
-                    Offset(pos.x - w / 2, pos.y - h), Size(w, h), CornerRadius(w * 0.15f))
-                // крыша
-                drawRoundRect(Color(0xFFAA1111),
-                    Offset(pos.x - w / 2, pos.y - h), Size(w, h * 0.1f), CornerRadius(w * 0.15f))
-                // окна
-                val winH = h * 0.2f
-                for (i in 0 until 3) {
-                    val wy = pos.y - h * 0.85f + winH * 1.6f * i
-                    drawRoundRect(Color(0xFF1A3A5A),
+                val w = s * 0.85f; val h = s * 2.3f
+                drawOval(Color.Black.copy(alpha = 0.55f),
+                    Offset(pos.x - w * 0.8f, pos.y - h * 0.1f), Size(w * 1.6f, h * 0.28f))
+                drawRoundRect(
+                    Brush.verticalGradient(listOf(Color(0xFFAA1111), Color(0xFF550000))),
+                    Offset(pos.x - w / 2, pos.y - h), Size(w, h), CornerRadius(w * 0.12f))
+                drawRoundRect(Color(0xFFDD3333),
+                    Offset(pos.x - w / 2, pos.y - h), Size(w, h * 0.08f), CornerRadius(w * 0.12f))
+                val winH = h * 0.18f
+                for (i in 0 until 4) {
+                    val wy = pos.y - h * 0.88f + winH * 1.4f * i
+                    drawRoundRect(Color(0xFF0A1A2A),
                         Offset(pos.x - w * 0.35f, wy), Size(w * 0.7f, winH), CornerRadius(4f))
-                    drawRoundRect(Color(0xFF00AAFF).copy(alpha = 0.4f),
-                        Offset(pos.x - w * 0.3f, wy + winH * 0.15f), Size(w * 0.3f, winH * 0.5f),
-                        CornerRadius(2f))
+                    drawRoundRect(Color(0xFF00AAFF).copy(alpha = 0.35f),
+                        Offset(pos.x - w * 0.3f, wy + winH * 0.15f),
+                        Size(w * 0.25f, winH * 0.5f), CornerRadius(2f))
                 }
-                // блик
-                drawLine(Color.White.copy(alpha = 0.3f),
-                    Offset(pos.x - w * 0.35f, pos.y - h * 0.98f),
-                    Offset(pos.x - w * 0.35f, pos.y - h * 0.15f), 2f)
+                drawRect(Color(0xFFFFDD00),
+                    Offset(pos.x - w / 2, pos.y - h * 0.18f), Size(w, h * 0.06f))
+                val lightAlpha = 0.6f + 0.4f * dn
+                drawCircle(Color(0xFFFFFFAA).copy(alpha = 0.5f * lightAlpha),
+                    w * 0.15f, Offset(pos.x - w * 0.25f, pos.y - h * 0.05f))
+                drawCircle(Color(0xFFFFFFAA).copy(alpha = 0.5f * lightAlpha),
+                    w * 0.15f, Offset(pos.x + w * 0.25f, pos.y - h * 0.05f))
+                drawCircle(Color.White, w * 0.07f, Offset(pos.x - w * 0.25f, pos.y - h * 0.05f))
+                drawCircle(Color.White, w * 0.07f, Offset(pos.x + w * 0.25f, pos.y - h * 0.05f))
+                drawCircle(Color(0xFF111111), w * 0.1f, Offset(pos.x - w * 0.3f, pos.y - h * 0.02f))
+                drawCircle(Color(0xFF111111), w * 0.1f, Offset(pos.x + w * 0.3f, pos.y - h * 0.02f))
             }
         })
     }
@@ -484,34 +533,105 @@ fun DrawScope.drawGame(game: Game) {
         val (pos, scale) = proj(c.z, c.lane - 1f)
         val r = W * 0.055f * scale
         val coinPhase = (game.time * 3f + c.z * 0.1f)
-        val widthFactor = abs(cos(coinPhase))  // эффект вращения
+        val widthFactor = abs(cos(coinPhase))
         items.add(Item(c.z) {
-            // свечение
-            drawCircle(Color(0xFFFFD700).copy(alpha = 0.25f), r * 2f,
+            drawCircle(Color(0xFFFFD700).copy(alpha = 0.15f), r * 2.5f,
                 Offset(pos.x, pos.y - r * 1.5f))
-            drawCircle(Color(0xFFFFD700).copy(alpha = 0.4f), r * 1.4f,
+            drawCircle(Color(0xFFFFD700).copy(alpha = 0.3f), r * 1.7f,
                 Offset(pos.x, pos.y - r * 1.5f))
-            // монета (овал меняется по ширине)
             drawOval(Color(0xFFFFD700),
                 Offset(pos.x - r * widthFactor, pos.y - r * 1.5f - r),
                 Size(r * 2f * widthFactor, r * 2f))
             drawOval(Color(0xFFFFAA00),
                 Offset(pos.x - r * widthFactor * 0.6f, pos.y - r * 1.5f - r * 0.6f),
                 Size(r * 1.2f * widthFactor, r * 1.2f))
-            // блик
-            drawCircle(Color.White.copy(alpha = 0.6f), r * 0.15f * widthFactor,
+            drawCircle(Color.White.copy(alpha = 0.7f), r * 0.15f * widthFactor,
                 Offset(pos.x - r * widthFactor * 0.4f, pos.y - r * 1.5f - r * 0.4f))
         })
     }
 
-    // Частицы (позади игрока)
     for (p in game.particles) {
         val (pos, scale) = proj(PLAYER_Z, p.x)
-        val r = W * 0.02f * scale * p.life
-        drawCircle(p.color.copy(alpha = p.life), r, Offset(pos.x + p.x * 10f, pos.y + p.y * 40f))
+        val lifeRatio = (p.life / p.maxLife).coerceIn(0f, 1f)
+        val r = W * 0.018f * scale * lifeRatio * p.size
+        drawCircle(p.color.copy(alpha = lifeRatio), r,
+            Offset(pos.x + p.x * 10f, pos.y + p.y * 40f))
     }
 
-    // ── Игрок
     val (pPos, pScale) = proj(PLAYER_Z, game.playerX - 1f)
     val jumpPx = game.playerY * pScale * W * 0.12f
+    val py = pPos.y - jumpPx
+    val ps = W * 0.19f * pScale
+    val legSwing = sin(game.runPhase) * if (game.onGround) 1f else 0.3f
+
+    items.add(Item(PLAYER_Z) {
+        val shadowA = (1f - game.playerY * 0.4f).coerceIn(0.15f, 0.55f)
+        drawOval(Color.Black.copy(alpha = shadowA),
+            Offset(pPos.x - ps * 0.5f, pPos.y - ps * 0.1f), Size(ps, ps * 0.3f))
+
+        val leanX = game.lean * ps * 0.15f
+
+        val legTop = py - ps * 0.3f
+        val legH = ps * 0.35f
+        val legW = ps * 0.22f
+        drawRoundRect(Color(0xFF003366),
+            Offset(pPos.x - ps * 0.28f + legSwing * ps * 0.1f + leanX, legTop),
+            Size(legW, legH), CornerRadius(legW * 0.3f))
+        drawRoundRect(Color(0xFF003366),
+            Offset(pPos.x + ps * 0.06f - legSwing * ps * 0.1f + leanX, legTop),
+            Size(legW, legH), CornerRadius(legW * 0.3f))
+        drawRoundRect(Color(0xFFFF00FF),
+            Offset(pPos.x - ps * 0.30f + legSwing * ps * 0.1f + leanX, legTop + legH * 0.75f),
+            Size(legW * 1.1f, legH * 0.3f), CornerRadius(legH * 0.1f))
+        drawRoundRect(Color(0xFFFF00FF),
+            Offset(pPos.x + ps * 0.04f - legSwing * ps * 0.1f + leanX, legTop + legH * 0.75f),
+            Size(legW * 1.1f, legH * 0.3f), CornerRadius(legH * 0.1f))
+
+        drawRoundRect(
+            Brush.verticalGradient(listOf(Color(0xFF00CCFF), Color(0xFF0066AA))),
+            Offset(pPos.x - ps * 0.35f + leanX, py - ps),
+            Size(ps * 0.7f, ps * 0.85f),
+            CornerRadius(ps * 0.18f)
+        )
+        drawRect(Color(0xFFFF00FF),
+            Offset(pPos.x - ps * 0.35f + leanX, py - ps * 0.65f),
+            Size(ps * 0.7f, ps * 0.08f))
+
+        val armH = ps * 0.45f
+        val armW = ps * 0.16f
+        val armY = py - ps * 0.85f
+        drawRoundRect(Color(0xFF00CCFF),
+            Offset(pPos.x - ps * 0.48f + leanX, armY + legSwing * ps * 0.1f),
+            Size(armW, armH), CornerRadius(armW * 0.5f))
+        drawRoundRect(Color(0xFF00CCFF),
+            Offset(pPos.x + ps * 0.32f + leanX, armY - legSwing * ps * 0.1f),
+            Size(armW, armH), CornerRadius(armW * 0.5f))
+
+        drawCircle(Color(0xFFFFDDBB), ps * 0.24f, Offset(pPos.x + leanX, py - ps * 1.15f))
+        drawRoundRect(Color(0xFF222222),
+            Offset(pPos.x - ps * 0.24f + leanX, py - ps * 1.4f),
+            Size(ps * 0.48f, ps * 0.18f), CornerRadius(ps * 0.08f))
+        drawCircle(Color.Black, ps * 0.03f, Offset(pPos.x - ps * 0.08f + leanX, py - ps * 1.16f))
+        drawCircle(Color.Black, ps * 0.03f, Offset(pPos.x + ps * 0.08f + leanX, py - ps * 1.16f))
+    })
+
+    items.sortByDescending { it.z }
+    for (it in items) it.draw()
+
+    for (s in game.speedLines) {
+        val lineX = s.x * W
+        val lineY = s.y * H
+        drawLine(Color.White.copy(alpha = s.alpha * 0.5f),
+            Offset(lineX, lineY), Offset(lineX, lineY + s.len * H), 2f, StrokeCap.Round)
+    }
+
+    drawRect(
+        Brush.verticalGradient(
+            listOf(Color.Black.copy(alpha = 0.35f), Color.Transparent, Color.Black.copy(alpha = 0.45f))
+        ), Offset.Zero, Size(W, H)
+    )
+
+    if (game.flash > 0f) {
+        drawRect(Color(0xFFFF3333).copy(alpha = game.flash * 0.4f), Offset.Zero, Size(W, H))
+    }
 }
