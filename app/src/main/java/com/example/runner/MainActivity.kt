@@ -1,13 +1,14 @@
 package com.example.runner
 
 import android.content.Context
+import android.media.AudioManager
+import android.media.MediaPlayer
+import android.media.ToneGenerator
 import android.os.Build
 import android.os.Bundle
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
-import android.media.AudioManager
-import android.media.ToneGenerator
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.Canvas
@@ -28,6 +29,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -47,16 +49,10 @@ private const val FOCAL = 6f
 private const val LANE_COUNT = 3
 private const val LANE_SPREAD = 0.28f
 
-enum class ObstacleType { LOW_BARRIER, HIGH_TRAIN, OVERHEAD_BAR }
+enum class ObstacleType { LOW_BARRIER, HIGH_TRAIN, OVERHEAD_BAR, ONCOMING_TRAIN }
 enum class PowerType { SHIELD, MAGNET }
 
-data class Obstacle(var lane: Int, var z: Float, var type: ObstacleType, var passed: Boolean = false) {
-    val height: Float get() = when (type) {
-        ObstacleType.LOW_BARRIER -> 1.2f
-        ObstacleType.HIGH_TRAIN -> 2.5f
-        ObstacleType.OVERHEAD_BAR -> -1f
-    }
-}
+data class Obstacle(var lane: Int, var z: Float, var type: ObstacleType, var passed: Boolean = false)
 
 data class Coin(var lane: Int, var z: Float, var collected: Boolean = false)
 data class PowerUp(var lane: Int, var z: Float, var type: PowerType, var collected: Boolean = false)
@@ -65,6 +61,8 @@ data class Star(var x: Float, var y: Float, var size: Float, var twinkle: Float)
 data class SpeedLine(var x: Float, var y: Float, var len: Float, var speed: Float, var alpha: Float)
 data class Building(var x: Float, var w: Float, var h: Float, var layer: Int, var windowPhase: Float)
 data class RainDrop(var x: Float, var y: Float, var speed: Float, var len: Float)
+data class Cloud(var x: Float, var y: Float, var w: Float, var h: Float, var speed: Float)
+data class Reflection(var lane: Int, var z: Float, var height: Float, var color: Color)
 
 class Game {
     var playerLane = 1
@@ -72,6 +70,8 @@ class Game {
     var playerY = 0f
     var playerVy = 0f
     var onGround = true
+    var onTrain = false
+    var trainY = 0f
     var isSliding = false
     var slideTime = 0f
     var lean = 0f
@@ -86,6 +86,8 @@ class Game {
     val speedLines = mutableListOf<SpeedLine>()
     val buildings = mutableListOf<Building>()
     val rain = mutableListOf<RainDrop>()
+    val clouds = mutableListOf<Cloud>()
+    val reflections = mutableListOf<Reflection>()
 
     var speed = 30f
     var distance = 0f
@@ -97,14 +99,21 @@ class Game {
     var flash = 0f
     var time = 0f
     var streak = 0
+    var combo = 1
     var dayNight = 0f
     var shieldTime = 0f
     var magnetTime = 0f
+    var slowmoTime = 0f
+    var lightningTimer = 0f
+    var lightningFlash = 0f
     var soundOn = true
+    var musicOn = true
+    var skinIndex = 0
 
     private var spawnTimer = 0f
     private var coinTimer = 0f
     private var powerTimer = 0f
+    private var oncomingTimer = 0f
 
     init {
         repeat(80) {
@@ -120,23 +129,35 @@ class Game {
             rain.add(RainDrop(Random.nextFloat(), Random.nextFloat(), 1.5f + Random.nextFloat() * 1.5f,
                 0.02f + Random.nextFloat() * 0.03f))
         }
+        repeat(10) {
+            clouds.add(Cloud(Random.nextFloat(), 0.05f + Random.nextFloat() * 0.15f,
+                0.15f + Random.nextFloat() * 0.2f, 0.04f + Random.nextFloat() * 0.03f,
+                0.005f + Random.nextFloat() * 0.01f))
+        }
     }
 
     fun reset() {
         playerLane = 1; playerX = 1f
         playerY = 0f; playerVy = 0f; onGround = true
+        onTrain = false; trainY = 0f
         isSliding = false; slideTime = 0f
         obstacles.clear(); coins.clear(); powerUps.clear()
-        particles.clear(); speedLines.clear()
+        particles.clear(); speedLines.clear(); reflections.clear()
         speed = 30f; distance = 0f; score = 0
-        gameOver = false; spawnTimer = 0f; coinTimer = 0f; powerTimer = 0f
-        shake = 0f; scorePulse = 0f; flash = 0f; streak = 0
+        gameOver = false; spawnTimer = 0f; coinTimer = 0f
+        powerTimer = 0f; oncomingTimer = 0f
+        shake = 0f; scorePulse = 0f; flash = 0f; streak = 0; combo = 1
         lean = 0f; jumpRotation = 0f
-        shieldTime = 0f; magnetTime = 0f
+        shieldTime = 0f; magnetTime = 0f; slowmoTime = 0f
+        lightningTimer = 0f; lightningFlash = 0f
     }
 
     fun jump() {
-        if (onGround && !gameOver && !isSliding) {
+        if (gameOver) return
+        if (onTrain) {
+            // прыжок с крыши поезда
+            playerVy = 15f; onGround = false; onTrain = false; jumpRotation = 0f
+        } else if (onGround && !isSliding) {
             playerVy = 15f; onGround = false; jumpRotation = 0f
         }
     }
@@ -148,39 +169,55 @@ class Game {
     fun moveLeft() { if (!gameOver && playerLane > 0) { playerLane--; lean = -1f } }
     fun moveRight() { if (!gameOver && playerLane < LANE_COUNT - 1) { playerLane++; lean = 1f } }
         fun update(dt: Float) {
-        time += dt
+        val realDt = dt
+        val speedMul = if (slowmoTime > 0f) 0.3f else 1f
+        val d = dt * speedMul
+
+        time += realDt
         dayNight = (sin(time * 0.08f) * 0.5f + 0.5f)
+        lightningTimer -= realDt
+        if (lightningTimer <= 0f) {
+            lightningTimer = 5f + Random.nextFloat() * 10f
+            lightningFlash = 1f
+        }
+        lightningFlash = max(0f, lightningFlash - realDt * 4f)
 
         if (gameOver) {
-            shake = max(0f, shake - dt * 3f)
-            flash = max(0f, flash - dt * 2f)
-            updateParticles(dt)
+            slowmoTime = max(0f, slowmoTime - realDt * 0.5f)
+            shake = max(0f, shake - realDt * 3f)
+            flash = max(0f, flash - realDt * 2f)
+            updateParticles(d)
             return
         }
 
-        speed = 30f + min(distance * 0.05f, 55f)
-        distance += speed * dt
-        score = max(score, distance.toInt())
-        runPhase += dt * speed * 0.45f
+        slowmoTime = max(0f, slowmoTime - realDt)
 
-        playerX += (playerLane - playerX) * min(1f, dt * 15f)
-        lean += (0f - lean) * min(1f, dt * 9f)
-        scorePulse = max(0f, scorePulse - dt * 4f)
-        shake = max(0f, shake - dt * 4f)
+        speed = 30f + min(distance * 0.05f, 55f)
+        distance += speed * d
+        score = max(score, distance.toInt())
+        runPhase += d * speed * 0.45f
+        skinIndex = (score / 500) % 4
+
+        playerX += (playerLane - playerX) * min(1f, d * 15f)
+        lean += (0f - lean) * min(1f, d * 9f)
+        scorePulse = max(0f, scorePulse - realDt * 4f)
+        shake = max(0f, shake - realDt * 4f)
 
         if (isSliding) {
-            slideTime -= dt
+            slideTime -= d
             if (slideTime <= 0f) isSliding = false
         }
-        if (shieldTime > 0f) shieldTime -= dt
-        if (magnetTime > 0f) magnetTime -= dt
+        if (shieldTime > 0f) shieldTime -= d
+        if (magnetTime > 0f) magnetTime -= d
 
+        // Прыжок/падение (учитываем крышу поезда)
         if (!onGround) {
-            playerY += playerVy * dt
-            playerVy -= 50f * dt
-            jumpRotation += dt * 8f
+            playerY += playerVy * d
+            playerVy -= 50f * d
+            jumpRotation += d * 8f
             if (playerY <= 0f) {
                 playerY = 0f; playerVy = 0f; onGround = true
+                onTrain = false
                 repeat(8) {
                     particles.add(Particle(0f, 0f, Random.nextFloat() * 0.8f - 0.4f,
                         -Random.nextFloat() * 0.6f, 0.4f, 0.4f, Color(0xFFAAAAAA), 1f))
@@ -188,28 +225,58 @@ class Game {
             }
         }
 
-        if (speed > 45f && Random.nextFloat() < dt * 12f) {
+        // Тень от игрока + след
+        if (onGround && !gameOver) {
+            repeat(1) {
+                if (Random.nextFloat() < 0.3f) {
+                    particles.add(Particle(playerX - 1f, 0f,
+                        Random.nextFloat() * 0.2f - 0.1f, -0.2f - Random.nextFloat() * 0.2f,
+                        0.3f, 0.3f, Color(0xFF666666), 0.8f))
+                }
+            }
+        }
+
+        // Скоростные линии
+        if (speed > 45f && Random.nextFloat() < realDt * 12f) {
             speedLines.add(SpeedLine(Random.nextFloat(), Random.nextFloat(),
                 0.1f + Random.nextFloat() * 0.15f, 2f + Random.nextFloat() * 2f, 0.5f))
         }
         val slRm = mutableListOf<SpeedLine>()
         for (s in speedLines) {
-            s.y += s.speed * dt * 0.8f
-            s.alpha -= dt * 1.5f
+            s.y += s.speed * d * 0.8f
+            s.alpha -= d * 1.5f
             if (s.alpha <= 0f || s.y > 1f) slRm.add(s)
         }
         speedLines.removeAll(slRm)
 
+        // Обновляем препятствия
         val obsRm = mutableListOf<Obstacle>()
         for (o in obstacles) {
-            o.z -= speed * dt
+            val obsSpeed = if (o.type == ObstacleType.ONCOMING_TRAIN) speed * 2.2f else speed
+            o.z -= obsSpeed * d
             if (o.z < -2f) { obsRm.add(o); continue }
+
+            // Прыжок на крышу высокого поезда (когда он близко и игрок в воздухе)
+            if (o.type == ObstacleType.HIGH_TRAIN && abs(o.z - PLAYER_Z) < 1.5f &&
+                abs(o.lane - playerX) < 0.4f && !onGround && playerY > 1.5f && !onTrain
+            ) {
+                onTrain = true
+                onGround = true
+                playerY = 2.5f
+                playerVy = 0f
+                score += 25
+                combo = min(combo + 1, 5)
+                triggerSound(ToneGenerator.TONE_PROP_ACK, 60)
+            }
+
             if (!o.passed && abs(o.z - PLAYER_Z) < 2f) {
                 if (abs(o.lane - playerX) < 0.4f) {
+                    val safeOnTrain = onTrain && o.type == ObstacleType.HIGH_TRAIN
                     val hit = when (o.type) {
                         ObstacleType.OVERHEAD_BAR -> !isSliding
-                        ObstacleType.LOW_BARRIER -> playerY < o.height * 0.9f
-                        ObstacleType.HIGH_TRAIN -> playerY < o.height * 0.9f
+                        ObstacleType.LOW_BARRIER -> playerY < 1.1f && !safeOnTrain
+                        ObstacleType.HIGH_TRAIN -> playerY < 2.3f && !safeOnTrain
+                        ObstacleType.ONCOMING_TRAIN -> playerY < 2.3f && !safeOnTrain
                     }
                     if (hit) {
                         if (shieldTime > 0f) {
@@ -224,16 +291,20 @@ class Game {
                             }
                         } else {
                             gameOver = true
+                            slowmoTime = 1.2f
                             bestScore = max(bestScore, score)
                             shake = 1f
                             flash = 1f
                             triggerVibrate(120)
-                            repeat(30) {
+                            repeat(40) {
                                 particles.add(Particle(playerX - 1f, 0f,
-                                    Random.nextFloat() * 1.4f - 0.7f, -Random.nextFloat() * 1.2f,
-                                    0.9f, 0.9f, Color(0xFFFF5533), 1.5f))
+                                    Random.nextFloat() * 1.6f - 0.8f, -Random.nextFloat() * 1.5f,
+                                    1.2f, 1.2f, Color(0xFFFF5533), 1.8f))
                             }
                         }
+                    } else {
+                        // Уворот — комбо
+                        combo = min(combo + 1, 5)
                     }
                 }
             }
@@ -241,19 +312,20 @@ class Game {
         }
         obstacles.removeAll(obsRm)
 
+        // Монеты
         val coinRm = mutableListOf<Coin>()
         for (c in coins) {
-            c.z -= speed * dt
+            c.z -= speed * d
             if (magnetTime > 0f && !c.collected && c.z < 25f && c.z > 0f) {
                 c.lane = playerLane
             }
             if (c.z < -2f) { coinRm.add(c); continue }
             if (!c.collected && abs(c.z - PLAYER_Z) < 2f &&
-                abs(c.lane - playerX) < 0.5f && playerY < 2.5f
+                abs(c.lane - playerX) < 0.5f && playerY < 2.8f
             ) {
                 c.collected = true
                 streak++
-                score += 10 + min(streak, 10) * 2
+                score += (10 + min(streak, 10) * 2) * combo
                 scorePulse = 1f
                 triggerSound(ToneGenerator.TONE_PROP_BEEP, 40)
                 repeat(14) {
@@ -266,9 +338,10 @@ class Game {
         }
         coins.removeAll(coinRm)
 
+        // Бонусы
         val powRm = mutableListOf<PowerUp>()
         for (p in powerUps) {
-            p.z -= speed * dt
+            p.z -= speed * d
             if (p.z < -2f) { powRm.add(p); continue }
             if (!p.collected && abs(p.z - PLAYER_Z) < 2f &&
                 abs(p.lane - playerX) < 0.5f && playerY < 3f
@@ -290,16 +363,38 @@ class Game {
         }
         powerUps.removeAll(powRm)
 
-        updateParticles(dt)
+        // Отражения — динамически обновляем
+        reflections.clear()
+        for (o in obstacles) {
+            if (o.z > 1f && o.z < 60f) {
+                reflections.add(Reflection(o.lane, o.z, 2f, Color(0xFFAA1111)))
+            }
+        }
+
+        updateParticles(d)
 
         if (coins.none { it.z < PLAYER_Z - 2f && !it.collected }) streak = 0
 
-        spawnTimer -= dt
+        // Спавн
+        spawnTimer -= d
         if (spawnTimer <= 0f) { spawnObstacle(); spawnTimer = max(0.7f, 1.6f - distance / 800f) }
-        coinTimer -= dt
+        coinTimer -= d
         if (coinTimer <= 0f) { spawnCoin(); coinTimer = 0.6f + Random.nextFloat() * 0.5f }
-        powerTimer -= dt
+        powerTimer -= d
         if (powerTimer <= 0f) { spawnPowerUp(); powerTimer = 12f + Random.nextFloat() * 8f }
+
+        // Встречные поезда
+        oncomingTimer -= d
+        if (oncomingTimer <= 0f && distance > 300f) {
+            spawnOncoming()
+            oncomingTimer = 6f + Random.nextFloat() * 6f
+        }
+
+        // Облака (параллакс)
+        for (c in clouds) {
+            c.x += c.speed * d
+            if (c.x > 1.2f) c.x = -0.2f
+        }
     }
 
     private fun updateParticles(dt: Float) {
@@ -318,8 +413,8 @@ class Game {
         val lane = Random.nextInt(LANE_COUNT)
         val r = Random.nextFloat()
         val type = when {
-            r < 0.4f -> ObstacleType.LOW_BARRIER
-            r < 0.75f -> ObstacleType.HIGH_TRAIN
+            r < 0.35f -> ObstacleType.LOW_BARRIER
+            r < 0.65f -> ObstacleType.HIGH_TRAIN
             else -> ObstacleType.OVERHEAD_BAR
         }
         val z = FAR_Z + Random.nextFloat() * 5f
@@ -327,6 +422,13 @@ class Game {
         for (o in obstacles) if (abs(o.z - z) < 15f) blocked.add(o.lane)
         if (blocked.contains(lane) || blocked.size >= 2) return
         obstacles.add(Obstacle(lane, z, type))
+    }
+
+    private fun spawnOncoming() {
+        val lane = Random.nextInt(LANE_COUNT)
+        val z = FAR_Z + 40f
+        if (obstacles.any { it.lane == lane && abs(it.z - z) < 25f }) return
+        obstacles.add(Obstacle(lane, z, ObstacleType.ONCOMING_TRAIN))
     }
 
     private fun spawnCoin() {
@@ -380,9 +482,12 @@ fun GameScreen() {
     val ctx = LocalContext.current
     val prefs = remember { ctx.getSharedPreferences("subway_prefs", 0) }
     val game = remember { Game() }
+    var mediaPlayer by remember { mutableStateOf<MediaPlayer?>(null) }
 
     LaunchedEffect(Unit) {
         game.bestScore = prefs.getInt("best", 0)
+        game.soundOn = prefs.getBoolean("sound", true)
+        game.musicOn = prefs.getBoolean("music", true)
         game.vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             val vm = ctx.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as VibratorManager
             vm.defaultVibrator
@@ -393,12 +498,26 @@ fun GameScreen() {
         game.tone = try {
             ToneGenerator(AudioManager.STREAM_MUSIC, 70)
         } catch (_: Exception) { null }
+        try {
+            val resId = ctx.resources.getIdentifier("bgmusic", "raw", ctx.packageName)
+            if (resId != 0) {
+                mediaPlayer = MediaPlayer.create(ctx, resId)
+                mediaPlayer?.isLooping = true
+                mediaPlayer?.setVolume(0.3f, 0.3f)
+                if (game.musicOn) mediaPlayer?.start()
+            }
+        } catch (_: Exception) {}
     }
 
     DisposableEffect(Unit) {
         onDispose {
             game.tone?.release()
+            mediaPlayer?.release()
         }
+    }
+
+    LaunchedEffect(game.musicOn) {
+        if (game.musicOn) mediaPlayer?.start() else mediaPlayer?.pause()
     }
 
     var tick by remember { mutableStateOf(0) }
@@ -457,6 +576,7 @@ fun GameScreen() {
             drawGame(game)
         }
 
+        // HUD
         Column(
             Modifier.align(Alignment.TopCenter).padding(top = 48.dp),
             horizontalAlignment = Alignment.CenterHorizontally
@@ -466,11 +586,14 @@ fun GameScreen() {
             Text("${game.score}", color = Color.White,
                 fontSize = (36 + game.scorePulse * 10).sp,
                 fontWeight = FontWeight.Bold, textAlign = TextAlign.Center)
-            Text("BEST: ${game.bestScore}", color = Color(0xFFAAAAAA),
-                fontSize = 14.sp)
+            Text("BEST: ${game.bestScore}", color = Color(0xFFAAAAAA), fontSize = 14.sp)
+            if (game.combo > 1) {
+                Text("COMBO x${game.combo}", color = Color(0xFFFF00FF),
+                    fontSize = 20.sp, fontWeight = FontWeight.Bold)
+            }
             if (game.streak >= 2) {
                 Text("x${game.streak}", color = Color(0xFFFFD700),
-                    fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                    fontSize = 16.sp, fontWeight = FontWeight.Bold)
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (game.shieldTime > 0f) {
@@ -486,26 +609,37 @@ fun GameScreen() {
             }
         }
 
-        // Кнопка звука в правом верхнем углу
-        Box(
-            Modifier
-                .align(Alignment.TopEnd)
-                .padding(top = 48.dp, end = 16.dp)
-                .pointerInput(Unit) {
-                    detectDragGestures { ch, _ ->
-                        ch.consume()
-                    }
-                }
+        // Кнопки настроек в правом верхнем углу
+        Column(
+            Modifier.align(Alignment.TopEnd).padding(top = 48.dp, end = 16.dp),
+            horizontalAlignment = Alignment.End
         ) {
             Text(
                 text = if (game.soundOn) "🔊" else "🔇",
-                fontSize = 28.sp,
+                fontSize = 26.sp,
                 modifier = Modifier.pointerInput(Unit) {
                     awaitPointerEventScope {
                         while (true) {
                             val ev = awaitPointerEvent()
                             if (ev.changes.any { it.pressed }) {
                                 game.soundOn = !game.soundOn
+                                prefs.edit().putBoolean("sound", game.soundOn).apply()
+                            }
+                        }
+                    }
+                }
+            )
+            Spacer(Modifier.height(8.dp))
+            Text(
+                text = if (game.musicOn) "🎵" else "🚫",
+                fontSize = 26.sp,
+                modifier = Modifier.pointerInput(Unit) {
+                    awaitPointerEventScope {
+                        while (true) {
+                            val ev = awaitPointerEvent()
+                            if (ev.changes.any { it.pressed }) {
+                                game.musicOn = !game.musicOn
+                                prefs.edit().putBoolean("music", game.musicOn).apply()
                             }
                         }
                     }
@@ -523,8 +657,8 @@ fun GameScreen() {
                     fontSize = 20.sp, fontWeight = FontWeight.Medium)
                 Spacer(Modifier.height(12.dp))
                 Text("← → смена полосы", color = Color(0xFFAAAAAA), fontSize = 16.sp)
-                Text("↑ прыжок", color = Color(0xFFAAAAAA), fontSize = 16.sp)
-                Text("↓ подкат под перекладиной", color = Color(0xFFAAAAAA), fontSize = 16.sp)
+                Text("↑ прыжок / на крышу поезда", color = Color(0xFFAAAAAA), fontSize = 16.sp)
+                Text("↓ подкат", color = Color(0xFFAAAAAA), fontSize = 16.sp)
             }
         }
 
@@ -579,17 +713,27 @@ fun DrawScope.drawGame(game: Game) {
     val groundFar = lerp(Color(0xFF2A2A3A), Color(0xFF05050F), dn)
     val roadColor = lerp(Color(0xFF55556A), Color(0xFF22223A), dn)
 
+    // Небо
     drawRect(
         Brush.verticalGradient(listOf(skyTop, skyMid, skyHorizon), 0f, horizonY),
         Offset.Zero, Size(W, horizonY)
     )
 
+    // Облака (параллакс)
+    for (c in game.clouds) {
+        drawOval(Color.White.copy(alpha = 0.15f + 0.1f * (1f - dn)),
+            Offset(c.x * W + shakeX, c.y * H + shakeY),
+            Size(c.w * W, c.h * H))
+    }
+
+    // Солнце/луна
     val sunX = W * 0.75f
     val sunY = horizonY * (0.4f + 0.2f * dn)
     val sunColor = lerp(Color(0xFFFFEE88), Color(0xFFFFF4C0), dn)
     drawCircle(sunColor.copy(alpha = 0.15f), W * 0.12f, Offset(sunX, sunY))
     drawCircle(sunColor, W * 0.06f, Offset(sunX, sunY))
 
+    // Звёзды
     if (dn > 0.3f) {
         for (s in game.stars) {
             val alpha = ((dn - 0.3f) / 0.7f) * (0.4f + 0.6f * abs(sin(game.time * 2f + s.twinkle)))
@@ -597,6 +741,7 @@ fun DrawScope.drawGame(game: Game) {
         }
     }
 
+    // Параллакс-город
     for (b in game.buildings) {
         val layerSpeed = 0.02f + b.layer * 0.015f
         val offset = (game.distance * layerSpeed) % 1f
@@ -624,6 +769,7 @@ fun DrawScope.drawGame(game: Game) {
         }
     }
 
+    // Туман
     drawRect(
         Brush.verticalGradient(
             listOf(Color.Transparent, lerp(Color(0xFFAA99BB).copy(alpha = 0.3f),
@@ -633,11 +779,13 @@ fun DrawScope.drawGame(game: Game) {
         Offset(0f, horizonY - H * 0.08f), Size(W, H * 0.12f)
     )
 
+    // Земля
     drawRect(
         Brush.verticalGradient(listOf(groundColor, groundFar), horizonY, H),
         Offset(0f, horizonY), Size(W, H - horizonY)
     )
 
+    // Дорога
     val halfW = 1.5f
     val (nl, _) = proj(0f, -halfW); val (nr, _) = proj(0f, halfW)
     val (fl, _) = proj(FAR_Z, -halfW); val (fr, _) = proj(FAR_Z, halfW)
@@ -647,6 +795,7 @@ fun DrawScope.drawGame(game: Game) {
     }
     drawPath(roadPath, roadColor)
 
+    // Мокрое отражение полос
     for (i in 0 until 3) {
         val z = 5f + i * 20f
         val (pl, _) = proj(z, -halfW * 0.85f)
@@ -655,6 +804,7 @@ fun DrawScope.drawGame(game: Game) {
             pl, pr, W * 0.02f)
     }
 
+    // Бегущие штрихи
     val dashLen = 4f
     val dashOffset = (game.distance % dashLen)
     var z = dashOffset - dashLen
@@ -672,6 +822,7 @@ fun DrawScope.drawGame(game: Game) {
         z += dashLen
     }
 
+    // Бордюры
     for (off in listOf(-halfW, halfW)) {
         val (n, _) = proj(0f, off); val (f, _) = proj(FAR_Z, off)
         val glowColor = lerp(Color(0xFFFF00FF), Color(0xFF00FFFF), dn)
@@ -680,6 +831,17 @@ fun DrawScope.drawGame(game: Game) {
         drawLine(glowColor, n, f, W * 0.008f)
     }
 
+    // Отражения объектов на дороге (перевёрнутые, полупрозрачные)
+    for (r in game.reflections) {
+        val (pos, scale) = proj(r.z, r.lane - 1f)
+        val s = W * 0.22f * scale
+        val reflH = s * r.height * 0.5f
+        drawRect(r.color.copy(alpha = 0.15f),
+            Offset(pos.x - s * 0.3f, pos.y),
+            Size(s * 0.6f, reflH))
+    }
+
+    // ── Объекты
     data class Item(val z: Float, val draw: () -> Unit)
     val items = mutableListOf<Item>()
 
@@ -722,14 +884,17 @@ fun DrawScope.drawGame(game: Game) {
                         Offset(pos.x - w * 0.4f, pos.y - h * 0.95f),
                         Offset(pos.x + w * 0.4f, pos.y - h * 0.95f), 2f)
                 }
-                ObstacleType.HIGH_TRAIN -> {
+                ObstacleType.HIGH_TRAIN, ObstacleType.ONCOMING_TRAIN -> {
                     val w = s * 0.85f; val h = s * 2.3f
+                    val isOncoming = o.type == ObstacleType.ONCOMING_TRAIN
+                    val bodyColor1 = if (isOncoming) Color(0xFFFF3333) else Color(0xFFAA1111)
+                    val bodyColor2 = if (isOncoming) Color(0xFF880000) else Color(0xFF550000)
                     drawOval(Color.Black.copy(alpha = 0.55f),
                         Offset(pos.x - w * 0.8f, pos.y - h * 0.1f), Size(w * 1.6f, h * 0.28f))
                     drawRoundRect(
-                        Brush.verticalGradient(listOf(Color(0xFFAA1111), Color(0xFF550000))),
+                        Brush.verticalGradient(listOf(bodyColor1, bodyColor2)),
                         Offset(pos.x - w / 2, pos.y - h), Size(w, h), CornerRadius(w * 0.12f))
-                    drawRoundRect(Color(0xFFDD3333),
+                    drawRoundRect(if (isOncoming) Color(0xFFFF6666) else Color(0xFFDD3333),
                         Offset(pos.x - w / 2, pos.y - h), Size(w, h * 0.08f), CornerRadius(w * 0.12f))
                     val winH = h * 0.18f
                     for (i in 0 until 4) {
@@ -740,7 +905,7 @@ fun DrawScope.drawGame(game: Game) {
                             Offset(pos.x - w * 0.3f, wy + winH * 0.15f),
                             Size(w * 0.25f, winH * 0.5f), CornerRadius(2f))
                     }
-                    drawRect(Color(0xFFFFDD00),
+                    drawRect(if (isOncoming) Color(0xFFFFFFFF) else Color(0xFFFFDD00),
                         Offset(pos.x - w / 2, pos.y - h * 0.18f), Size(w, h * 0.06f))
                     val lightAlpha = 0.6f + 0.4f * dn
                     drawCircle(Color(0xFFFFFFAA).copy(alpha = 0.5f * lightAlpha),
@@ -796,7 +961,7 @@ fun DrawScope.drawGame(game: Game) {
                     close()
                 }
                 drawPath(path, color)
-                drawPath(path, Color.White, style = androidx.compose.ui.graphics.drawscope.Stroke(2f))
+                drawPath(path, Color.White, style = Stroke(2f))
             } else {
                 drawCircle(color, r, Offset(pos.x, pos.y - r * 1.5f))
                 drawCircle(Color.White, r * 0.5f, Offset(pos.x, pos.y - r * 1.5f))
@@ -813,12 +978,22 @@ fun DrawScope.drawGame(game: Game) {
             Offset(pos.x + p.x * 10f, pos.y + p.y * 40f))
     }
 
+    // ── Игрок
     val (pPos, pScale) = proj(PLAYER_Z, game.playerX - 1f)
     val jumpPx = game.playerY * pScale * W * 0.12f
     val py = pPos.y - jumpPx
     val ps = W * 0.19f * pScale
     val legSwing = sin(game.runPhase) * if (game.onGround) 1f else 0.3f
     val slideScale = if (game.isSliding) 0.5f else 1f
+
+    // Цвет скина
+    val skinColors = listOf(
+        Pair(Color(0xFF00CCFF), Color(0xFF0066AA)),
+        Pair(Color(0xFFFF33AA), Color(0xFF880044)),
+        Pair(Color(0xFF33FF88), Color(0xFF006622)),
+        Pair(Color(0xFFFFDD00), Color(0xFF886600))
+    )
+    val skin = skinColors[game.skinIndex]
 
     items.add(Item(PLAYER_Z) {
         val shadowA = (1f - game.playerY * 0.4f).coerceIn(0.15f, 0.55f)
@@ -830,7 +1005,7 @@ fun DrawScope.drawGame(game: Game) {
             drawCircle(Color(0xFF00AAFF).copy(alpha = auraAlpha),
                 ps * 1.4f, Offset(pPos.x, py - ps * 0.9f))
             drawCircle(Color(0xFF00AAFF), ps * 1.4f, Offset(pPos.x, py - ps * 0.9f),
-                style = androidx.compose.ui.graphics.drawscope.Stroke(2f))
+                style = Stroke(2f))
         }
 
         val leanX = game.lean * ps * 0.15f
@@ -854,7 +1029,7 @@ fun DrawScope.drawGame(game: Game) {
         val bodyH = ps * 0.85f * slideScale
         val bodyY = py - bodyH
         drawRoundRect(
-            Brush.verticalGradient(listOf(Color(0xFF00CCFF), Color(0xFF0066AA))),
+            Brush.verticalGradient(listOf(skin.first, skin.second)),
             Offset(pPos.x - ps * 0.35f + leanX, bodyY),
             Size(ps * 0.7f, bodyH),
             CornerRadius(ps * 0.18f * slideScale)
@@ -866,10 +1041,10 @@ fun DrawScope.drawGame(game: Game) {
         val armH = ps * 0.45f * slideScale
         val armW = ps * 0.16f
         val armY = bodyY - armH * 0.3f
-        drawRoundRect(Color(0xFF00CCFF),
+        drawRoundRect(skin.first,
             Offset(pPos.x - ps * 0.48f + leanX, armY + legSwing * ps * 0.1f),
             Size(armW, armH), CornerRadius(armW * 0.5f))
-        drawRoundRect(Color(0xFF00CCFF),
+        drawRoundRect(skin.first,
             Offset(pPos.x + ps * 0.32f + leanX, armY - legSwing * ps * 0.1f),
             Size(armW, armH), CornerRadius(armW * 0.5f))
 
@@ -888,7 +1063,7 @@ fun DrawScope.drawGame(game: Game) {
     items.sortByDescending { it.z }
     for (it in items) it.draw()
 
-    // Дождь поверх всего
+    // Дождь
     for (d in game.rain) {
         val dropY = ((d.y + game.time * d.speed * 0.5f) % 1f) * H
         drawLine(Color(0xFF88AAFF).copy(alpha = 0.4f),
@@ -896,6 +1071,24 @@ fun DrawScope.drawGame(game: Game) {
             Offset(d.x * W - 6f, dropY + d.len * H), 1.5f, StrokeCap.Round)
     }
 
+    // Молния
+    if (game.lightningFlash > 0f) {
+        val flashAlpha = game.lightningFlash * 0.7f
+        drawRect(Color.White.copy(alpha = flashAlpha * 0.3f), Offset.Zero, Size(W, H))
+        val boltX = W * 0.3f
+        val boltPath = Path().apply {
+            moveTo(boltX, 0f)
+            lineTo(boltX - W * 0.02f, horizonY * 0.3f)
+            lineTo(boltX + W * 0.02f, horizonY * 0.35f)
+            lineTo(boltX - W * 0.01f, horizonY * 0.6f)
+            lineTo(boltX + W * 0.015f, horizonY * 0.65f)
+            lineTo(boltX, horizonY * 0.85f)
+        }
+        drawPath(boltPath, Color(0xFFEEEEFF).copy(alpha = flashAlpha),
+            style = Stroke(3f, cap = StrokeCap.Round))
+    }
+
+    // Скоростные линии
     for (s in game.speedLines) {
         val lineX = s.x * W
         val lineY = s.y * H
@@ -903,12 +1096,19 @@ fun DrawScope.drawGame(game: Game) {
             Offset(lineX, lineY), Offset(lineX, lineY + s.len * H), 2f, StrokeCap.Round)
     }
 
+    // Slow-mo эффект — тонировка
+    if (game.slowmoTime > 0f) {
+        drawRect(Color(0xFF0044AA).copy(alpha = 0.2f), Offset.Zero, Size(W, H))
+    }
+
+    // Виньетка
     drawRect(
         Brush.verticalGradient(
             listOf(Color.Black.copy(alpha = 0.35f), Color.Transparent, Color.Black.copy(alpha = 0.45f))
         ), Offset.Zero, Size(W, H)
     )
 
+    // Вспышка при game over
     if (game.flash > 0f) {
         drawRect(Color(0xFFFF3333).copy(alpha = game.flash * 0.4f), Offset.Zero, Size(W, H))
     }
