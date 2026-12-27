@@ -514,4 +514,4 @@ fun DrawScope.drawGame(game: Game) {
     // ── Игрок
     val (pPos, pScale) = proj(PLAYER_Z, game.playerX - 1f)
     val jumpPx = game.playerY * pScale * W * 0.12f
-    v
+}
